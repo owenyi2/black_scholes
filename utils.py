@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button, Slider
 import numpy as np
+import scipy as sp
 from scipy.special import ndtr
 
 from typing import Callable, Optional, Union, NamedTuple
@@ -93,103 +94,102 @@ class Put(Contract):
     def price(self, S: ArrayLike, t: ArrayLike, r: ArrayLike, sigma: ArrayLike) -> ArrayLike:
         return BS_PUT(S, self.K, self.expiry - t, r, sigma)
 
-SliderArgs = NamedTuple('SliderArgs', [('valmin', float), ('valmax', float), ('valinit', float)])
+class Greek:
+    def __init__(self, name: str, diff: dict[str, int]):
+        self.name = name
+        self.diff = diff
 
-class PlotVs:
-    def __init__(self, # tuple[float, float, float] is gross, replace with struct or enum (e.g. to distinguish between single value and range of value)
-                 contract: Contract,
-                 expiry: float,
-                 aux_inputs: dict[str, Union[float, SliderArgs]],
-                 x_label: str, # TODO: replace str with enum
-                 x: npt.NDArray[np.float64],
-                 ):
-        self.contract = contract 
-        self.expiry = expiry
-        self.x_label = x_label
-        self.x = x
-        self.aux_inputs = aux_inputs
- 
-        self.kwargs: dict[str, ArrayLike] = { 
-            k: v if isinstance(v, float) else v.valinit for k, v in self.aux_inputs.items() 
-                       }
-        self.kwargs[x_label] = x
+class PlotV2:
+    def __init__(
+            self,
+            contract: Contract,
+            domain: dict[str, ArrayLike], # this should be collapsed to a dict[str, <some sort of object>]
+            inputs: dict[str, float],
+            fig: mpl.figure.Figure
+    ):
+        self.contract = contract
+        self.domain = domain
+        self.inputs = inputs
 
-        self.line = None
-        self.gradline = None
+        self.mesh = dict(
+            zip(
+                self.domain.keys(),
+                np.meshgrid(*self.domain.values(), indexing = "ij"),
+            )
+        )
+        self.arg_order = { k: list(self.domain.keys()).index(k) for k in self.domain.keys() }
+        # e.g. if self.domain.keys() was ['S', 't', 'sigma'], then self.arg_order['t'] = 1
+        self.Prices = self.contract.price(**self.mesh)
+        self.axes = {}
+        self.fig = fig
+        self.setup_fig()
+
+
+    def add_plot(self, greek: Greek, x_arg: str, ax: mpl.axes.Axes):
+        assert x_arg in self.domain.keys()
+        # `greek` contains a dictionary which tells what to diff Price wrt and how many times
+        values = self.Prices
+        for arg, times in greek.diff.items(): # do the diff
+            for _ in range(times):
+                values = np.gradient(values, self.domain[arg], axis = self.arg_order[arg])
+        # create an interpolation function to model this diff
+        interp = sp.interpolate.RegularGridInterpolator(self.domain.values(), values) 
+
+        ax.set_xlabel(x_arg)
+        ax.set_ylabel(greek.name)
+        inputs = np.tile(list(self.inputs.values()), (len(self.domain[x_arg]), 1))
+        inputs[:, self.arg_order[x_arg]] = self.domain[x_arg]
+        line, = ax.plot(self.domain[x_arg], interp(inputs))
+        self.axes[greek.name] = (
+            interp, x_arg, line, ax
+        ) # store everything needed to draw this greek
+        # x_arg a string denoting what to draw the x-axis e.g. plot Delta against Stock price what have `x = "S"`
+
+    def update(self, val: float):
+        for label, slider in self.sliders.items():
+            self.inputs[label] = slider.val
+
+        # god this code sucks
+        # OK HERE's WHAT THIS CODE DOES IN PLAIN ENGLISH
+        # - pls read `add_plot` first 
+        # - interp takes in inputs as a 2D array
+          # (n, N) for n points each N-dimensional. e.g. (S, t, sigma, r) is a 4 dimensional point
+          # our inputs are of the form [[const, x, const, const] for x in self.domain(x_arg)]
+          # further complicated is where `x` should go needs to be looked up via self.arg_order
+
+        for (interp, x_arg, line, ax) in self.axes.values():
+            inputs = np.tile(list(self.inputs.values()), (len(self.domain[x_arg]), 1))
+            inputs[:, self.arg_order[x_arg]] = self.domain[x_arg]
+            y_vals = interp(inputs)
+            line.set_ydata(y_vals)
+            ax.relim()      
+            ax.autoscale()  
+        self.fig.canvas.draw_idle()
+
+    def setup_fig(
+            self,
+    ):
+        self.fig.subplots_adjust(bottom=0.25)
         
-    def plot(self,
-             fig: mpl.figure.Figure,
-             ax: mpl.axes.Axes,
-             ):
+        x0 = 0.1
+        y0 = 0
+        width = 0.8
+        height = 1
 
-        contract_price = self.contract.price(**self.kwargs) 
-        self.line, = ax.plot(self.x, contract_price)
-        fig.subplots_adjust(bottom=0.25)
+        slider_height = 0.02 
 
         self.sliders = {}
-        ax_position = ax.get_position()
-        x0, y0, width, height = ax_position.bounds
-        
-        slider_height = 0.02
-       
-        y0 = y0 + height + 3 * slider_height
-        fig.subplots_adjust(top = y0 - 0.1) 
-
-        def update(val: float): 
-            for label, slider in self.sliders.items():
-                self.kwargs[label] = slider.val
-
-            contract_price = self.contract.price(**self.kwargs)
-            self.line.set_ydata(contract_price)
-            if self.gradline is not None:
-                self.gradline.set_ydata(np.gradient(contract_price, self.x))
-
-
-            fig.canvas.draw_idle()
-
-        for label, v in self.aux_inputs.items():
-            if isinstance(v, float):
+        for label, arr in self.domain.items():
+            if len(arr) <= 1:
                 continue
-
             slider = Slider(
-                ax = fig.add_axes(
-                        # mpl.axes.Axes(fig, mpl.transforms.Bbox.from_bounds(x0, y0, width, slider_height))
-                        (x0, y0, width, slider_height)
-                    ),
+                ax = self.fig.add_axes((x0, y0, width, slider_height)),
                 label = label,
-                valmin = v.valmin,
-                valinit = v.valinit,
-                valmax = v.valmax
-                    )
-
+                valmin = arr[0],
+                valmax = arr[-1],
+                valinit = self.inputs[label]
+            )
             self.sliders[label] = slider
-             
-            slider.on_changed(update)
-            
+            slider.on_changed(lambda val: self.update(val))
             y0 += slider_height * 1.1
-
-    def show_expiry(self,
-                    ax: mpl.axes.Axes):
-        kwargs = self.kwargs.copy()
-        kwargs["t"] = self.expiry
-        contract_price = self.contract.price(**kwargs)
-        line, = ax.plot(self.x, contract_price, linestyle="dashdot", color = "black")
-
-    def plot_gradient(self,
-             ax: mpl.axes.Axes,
-                      ): # TODO: generalise this so you can plot double gradient
-        contract_price = self.contract.price(**self.kwargs) 
-        self.gradline, = ax.plot(self.x, np.gradient(contract_price, self.x)) 
-    
-    def show_gradient_expiry(self,
-                       ax: mpl.axes.Axes,
-                       ):
-        # also right now, the graph at Expiry doesn't update when r, sigma, t changes
-        # for Vol spreads that's fine (same expiry) so at expiry volatility and r has no impact
-        # but it really should because for a calendar spread, the expiry is when (the short duration leg) expires but the long duration leg still has intrinsic value at that point
-        kwargs = self.kwargs.copy()
-        kwargs["t"] = self.expiry
-        contract_price = self.contract.price(**kwargs)
-        line, = ax.plot(self.x, np.gradient(contract_price, self.x), linestyle="dashdot", color = "black")
-
 
